@@ -276,12 +276,16 @@ static bool mful_load_(poom_nfc_emu_mful_t* m, const char* path, poom_nfc_emu_cf
 
 static bool mful_locked_(const poom_nfc_emu_mful_t* m, uint8_t page)
 {
+    /* Static lock bytes (page 2, bytes 2-3). Byte 2 bits 7..3 lock pages
+     * 7..3 (bits 2..0 are block-locks, not page locks); byte 3 bits 7..0
+     * lock pages 15..8. So page N (3..15) is locked by bit N of the pair.
+     * Amiibo ship with 0F E0: page 3 and pages 13-15 locked, 4-12 open. */
     const uint16_t locks = (uint16_t)m->image[10] | ((uint16_t)m->image[11] << 8);
-    if(page < 3U) return true;
+    if(page < 2U) return true;
+    if(page == 2U) return false;  /* only the lock bytes change, by OR */
     if(page <= 15U)
     {
-        const uint8_t bit = (page <= 7U) ? (uint8_t)(page - 3U) : (uint8_t)(page - 2U);
-        return (locks & (1U << bit)) != 0U;
+        return (locks & (1U << page)) != 0U;
     }
     return false;
 }
@@ -374,7 +378,15 @@ uint16_t poom_nfc_emu_mful_process(poom_nfc_emu_mful_t* m, const uint8_t* cmd,
         m->compat_pending = false;
         if(cmd_len != 16U || mful_locked_(m, m->compat_page) || mful_requires_auth_(m, m->compat_page, true))
             return mful_nak_(rsp, restart);
-        mful_write_page_(m, m->compat_page, cmd);
+        if(m->compat_page == 2U)
+        {
+            m->image[10] |= cmd[2];
+            m->image[11] |= cmd[3];
+        }
+        else if(m->compat_page == 3U)
+            for(uint8_t i = 0U; i < 4U; i++) m->image[12U + i] |= cmd[i];
+        else
+            mful_write_page_(m, m->compat_page, cmd);
         rsp[0] = MFUL_ACK;
         return MFUL_ACK_BITS;
     }
@@ -402,7 +414,13 @@ uint16_t poom_nfc_emu_mful_process(poom_nfc_emu_mful_t* m, const uint8_t* cmd,
         case MFUL_WRITE:
             if(cmd_len != 6U || page >= m->pages || mful_locked_(m, page) || mful_requires_auth_(m, page, true))
                 return mful_nak_(rsp, restart);
-            if(page == 2U || page == 3U)
+            if(page == 2U)
+            {
+                /* Bytes 0-1 of page 2 are read-only; lock bytes only set bits. */
+                m->image[10] |= cmd[4];
+                m->image[11] |= cmd[5];
+            }
+            else if(page == 3U)
                 for(uint8_t i = 0U; i < 4U; i++) m->image[(uint16_t)page * 4U + i] |= cmd[2U + i];
             else
                 mful_write_page_(m, page, &cmd[2]);
@@ -414,12 +432,29 @@ uint16_t poom_nfc_emu_mful_process(poom_nfc_emu_mful_t* m, const uint8_t* cmd,
             m->compat_page = page; m->compat_pending = true; rsp[0] = MFUL_ACK;
             return MFUL_ACK_BITS;
         case MFUL_PWD_AUTH:
-            if(cmd_len != 5U || memcmp(&cmd[1], m->pwd, sizeof(m->pwd)) != 0)
+        {
+            bool uid_pwd = false;
+            if(cmd_len != 5U || rsp_max < 2U)
                 return mful_nak_(rsp, restart);
-            if(rsp_max < 2U) return 0U;
+            if(memcmp(&cmd[1], m->pwd, sizeof(m->pwd)) != 0)
+            {
+                /* An NTAG215 whose dump didn't pass the Amiibo check still
+                 * accepts the UID-derived Amiibo password, so registering
+                 * doesn't hinge on the dump's config pages. */
+                uint8_t uid[7];
+                uint8_t derived[4];
+                uid[0] = m->image[0]; uid[1] = m->image[1]; uid[2] = m->image[2];
+                uid[3] = m->image[4]; uid[4] = m->image[5]; uid[5] = m->image[6]; uid[6] = m->image[7];
+                mful_amiibo_pwd_(uid, derived);
+                uid_pwd = (m->pages == 135U) && (uid[0] == 0x04U) &&
+                          (memcmp(&cmd[1], derived, sizeof(derived)) == 0);
+                if(!uid_pwd) return mful_nak_(rsp, restart);
+            }
             m->auth_ok = true;
-            memcpy(rsp, m->pack, sizeof(m->pack));
+            if(uid_pwd) { rsp[0] = 0x80U; rsp[1] = 0x80U; }
+            else memcpy(rsp, m->pack, sizeof(m->pack));
             return 16U;
+        }
         case MFUL_GET_VERSION:
             if(cmd_len != 1U || rsp_max < sizeof(m->version)) return mful_nak_(rsp, restart);
             memcpy(rsp, m->version, sizeof(m->version)); return 64U;
