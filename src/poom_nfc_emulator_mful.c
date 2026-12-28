@@ -274,14 +274,52 @@ static bool mful_load_(poom_nfc_emu_mful_t* m, const char* path, poom_nfc_emu_cf
     return ok;
 }
 
+/* True only for a dump that carries Amiibo game data: an NTAG215 with an
+ * NXP UID, the Amiibo capability container (F1 10 FF EE) and the Amiibo data
+ * marker 0xA5 at the start of page 4. A normal NTAG215 keeps the NDEF
+ * capability container (E1 10 3E 00) and starts page 4 with an NDEF TLV, so
+ * it never matches. */
+static bool mful_has_amiibo_data_(const poom_nfc_emu_mful_t* m)
+{
+    static const uint8_t amiibo_cc[4] = {0xF1U, 0x10U, 0xFFU, 0xEEU};
+    return (m->pages == 135U) && (m->image[0] == 0x04U) &&
+           (memcmp(&m->image[3U * MFUL_PAGE_SIZE], amiibo_cc, sizeof(amiibo_cc)) == 0) &&
+           (m->image[4U * MFUL_PAGE_SIZE] == 0xA5U);
+}
+
+/* Write to the static lock bytes (page 2, bytes 2-3). Bits can only be set,
+ * never cleared, and a set block-lock bit freezes the lock bits it covers
+ * (NTAG21x datasheet, static lock bytes):
+ *   byte 2 bit 0 (BL-CC)    freezes byte 2 bit 3        (L-CC, page 3)
+ *   byte 2 bit 1 (BL-9..4)  freezes byte 2 bits 7..4 and byte 3 bits 1..0
+ *   byte 2 bit 2 (BL-15..10) freezes byte 3 bits 7..2
+ * Bytes 0-1 of page 2 (UID3 and internal) are read-only and never change. */
+static void mful_write_lock_bytes_(poom_nfc_emu_mful_t* m, uint8_t lock0, uint8_t lock1)
+{
+    const uint8_t cur0 = m->image[10];
+    uint8_t mask0 = 0xFFU;
+    uint8_t mask1 = 0xFFU;
+
+    if((cur0 & 0x01U) != 0U) mask0 &= (uint8_t)~0x08U;
+    if((cur0 & 0x02U) != 0U) { mask0 &= (uint8_t)~0xF0U; mask1 &= (uint8_t)~0x03U; }
+    if((cur0 & 0x04U) != 0U) mask1 &= (uint8_t)~0xFCU;
+
+    m->image[10] |= (uint8_t)(lock0 & mask0);
+    m->image[11] |= (uint8_t)(lock1 & mask1);
+}
+
 static bool mful_locked_(const poom_nfc_emu_mful_t* m, uint8_t page)
 {
+    /* Static lock bytes (page 2, bytes 2-3). Byte 2 bits 7..3 lock pages
+     * 7..3 (bits 2..0 are block-locks, not page locks); byte 3 bits 7..0
+     * lock pages 15..8. So page N (3..15) is locked by bit N of the pair.
+     * Amiibo ship with 0F E0: page 3 and pages 13-15 locked, 4-12 open. */
     const uint16_t locks = (uint16_t)m->image[10] | ((uint16_t)m->image[11] << 8);
-    if(page < 3U) return true;
+    if(page < 2U) return true;
+    if(page == 2U) return false;  /* only the lock bytes change, by OR */
     if(page <= 15U)
     {
-        const uint8_t bit = (page <= 7U) ? (uint8_t)(page - 3U) : (uint8_t)(page - 2U);
-        return (locks & (1U << bit)) != 0U;
+        return (locks & (1U << page)) != 0U;
     }
     return false;
 }
@@ -374,7 +412,12 @@ uint16_t poom_nfc_emu_mful_process(poom_nfc_emu_mful_t* m, const uint8_t* cmd,
         m->compat_pending = false;
         if(cmd_len != 16U || mful_locked_(m, m->compat_page) || mful_requires_auth_(m, m->compat_page, true))
             return mful_nak_(rsp, restart);
-        mful_write_page_(m, m->compat_page, cmd);
+        if(m->compat_page == 2U)
+            mful_write_lock_bytes_(m, cmd[2], cmd[3]);
+        else if(m->compat_page == 3U)
+            for(uint8_t i = 0U; i < 4U; i++) m->image[12U + i] |= cmd[i];
+        else
+            mful_write_page_(m, m->compat_page, cmd);
         rsp[0] = MFUL_ACK;
         return MFUL_ACK_BITS;
     }
@@ -402,7 +445,9 @@ uint16_t poom_nfc_emu_mful_process(poom_nfc_emu_mful_t* m, const uint8_t* cmd,
         case MFUL_WRITE:
             if(cmd_len != 6U || page >= m->pages || mful_locked_(m, page) || mful_requires_auth_(m, page, true))
                 return mful_nak_(rsp, restart);
-            if(page == 2U || page == 3U)
+            if(page == 2U)
+                mful_write_lock_bytes_(m, cmd[4], cmd[5]);
+            else if(page == 3U)
                 for(uint8_t i = 0U; i < 4U; i++) m->image[(uint16_t)page * 4U + i] |= cmd[2U + i];
             else
                 mful_write_page_(m, page, &cmd[2]);
@@ -414,12 +459,30 @@ uint16_t poom_nfc_emu_mful_process(poom_nfc_emu_mful_t* m, const uint8_t* cmd,
             m->compat_page = page; m->compat_pending = true; rsp[0] = MFUL_ACK;
             return MFUL_ACK_BITS;
         case MFUL_PWD_AUTH:
-            if(cmd_len != 5U || memcmp(&cmd[1], m->pwd, sizeof(m->pwd)) != 0)
+        {
+            bool uid_pwd = false;
+            if(cmd_len != 5U || rsp_max < 2U)
                 return mful_nak_(rsp, restart);
-            if(rsp_max < 2U) return 0U;
+            if(memcmp(&cmd[1], m->pwd, sizeof(m->pwd)) != 0)
+            {
+                /* An Amiibo dump whose config pages didn't pass the Amiibo
+                 * check still accepts the UID-derived Amiibo password, so
+                 * registering doesn't hinge on those pages. Other NTAG215
+                 * tags never get this fallback (see mful_has_amiibo_data_). */
+                uint8_t uid[7];
+                uint8_t derived[4];
+                uid[0] = m->image[0]; uid[1] = m->image[1]; uid[2] = m->image[2];
+                uid[3] = m->image[4]; uid[4] = m->image[5]; uid[5] = m->image[6]; uid[6] = m->image[7];
+                mful_amiibo_pwd_(uid, derived);
+                uid_pwd = mful_has_amiibo_data_(m) &&
+                          (memcmp(&cmd[1], derived, sizeof(derived)) == 0);
+                if(!uid_pwd) return mful_nak_(rsp, restart);
+            }
             m->auth_ok = true;
-            memcpy(rsp, m->pack, sizeof(m->pack));
+            if(uid_pwd) { rsp[0] = 0x80U; rsp[1] = 0x80U; }
+            else memcpy(rsp, m->pack, sizeof(m->pack));
             return 16U;
+        }
         case MFUL_GET_VERSION:
             if(cmd_len != 1U || rsp_max < sizeof(m->version)) return mful_nak_(rsp, restart);
             memcpy(rsp, m->version, sizeof(m->version)); return 64U;

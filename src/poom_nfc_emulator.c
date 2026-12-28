@@ -536,6 +536,15 @@ static void poom_nfc_emu_handle_l3(void)
     s_emu.l3_ctx.txBuf    = s_emu.tx_buf;
     s_emu.l3_ctx.txBufLen = tx_bits;
     s_emu.l3_ctx.flags    = RFAL_TXRX_FLAGS_DEFAULT;
+    if((tx_bits % 8U) != 0U)
+    {
+        /* Short frames such as the 4-bit ACK/NAK of Ultralight/NTAG carry
+         * no CRC and no parity (ISO/IEC 14443-3). With the default flags the
+         * chip appends a CRC, so a reader sees a garbled ACK and treats every
+         * WRITE as failed (Switch: "failed to register"). */
+        s_emu.l3_ctx.flags |= (uint32_t)RFAL_TXRX_FLAGS_CRC_TX_MANUAL |
+                              (uint32_t)RFAL_TXRX_FLAGS_PAR_TX_NONE;
+    }
 
     rc = rfalStartTransceive(&s_emu.l3_ctx);
     if(rc != ERR_NONE)
